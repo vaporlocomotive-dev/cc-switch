@@ -597,7 +597,11 @@ impl RequestForwarder {
         // 客户端错误：整流后请求仍违法，下一家也修不好 → 直接返回。
         let is_provider_error = match &retry_err {
             ProxyError::Timeout(_) | ProxyError::ForwardFailed(_) => true,
-            ProxyError::UpstreamError { status, .. } => *status >= 500,
+            ProxyError::UpstreamError { status, body } => {
+                *status >= 500
+                    || (!super::providers::is_codex_official_provider(provider)
+                        && is_retryable_upstream_400(*status, body.as_deref()))
+            }
             _ => false,
         };
 
@@ -2875,7 +2879,10 @@ impl RequestForwarder {
             //
             // 其他 4xx（401/403/404/408/409/429/451 等）和全部 5xx 都保留
             // Retryable —— 换一家 provider 可能持有不同的 key、配额、地域或模型映射。
-            ProxyError::UpstreamError { status, .. } => match *status {
+            ProxyError::UpstreamError { status, body } => match *status {
+                400 if is_retryable_upstream_400(*status, body.as_deref()) => {
+                    ErrorCategory::Retryable
+                }
                 400 | 405 | 406 | 413 | 414 | 415 | 422 | 501 => ErrorCategory::NonRetryable,
                 _ => ErrorCategory::Retryable,
             },

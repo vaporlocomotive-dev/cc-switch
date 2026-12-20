@@ -188,6 +188,49 @@ pub enum ErrorCategory {
     NonRetryable, // 认证失败、参数错误、4xx 错误
 }
 
+/// HTTP 400 phrases that indicate a provider-side credential/model pool
+/// outage rather than an invalid client request (issue #10667).
+const PROVIDER_UNAVAILABLE_400_PHRASES: &[&str] = &["not available on any active credential"];
+
+/// Returns `true` when an upstream HTTP 400 error reflects a provider-side
+/// credential/model unavailability failure that should fail over to the next
+/// provider and count against circuit-breaker health.
+///
+/// For JSON payloads, only recognized error fields are inspected so echoed user
+/// prompt text in unrelated fields cannot falsely trigger failover. For
+/// non-JSON payloads, the full response body is checked.
+pub fn is_retryable_upstream_400(status: u16, body: Option<&str>) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let Some(body) = body.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let candidates = [
+            value.pointer("/error/message"),
+            value.pointer("/error/code"),
+            value.pointer("/error/type"),
+            value.pointer("/message"),
+            value.pointer("/detail"),
+            value.pointer("/error"),
+        ];
+        return candidates
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .any(contains_provider_unavailable_phrase);
+    }
+    contains_provider_unavailable_phrase(body)
+}
+
+fn contains_provider_unavailable_phrase(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    PROVIDER_UNAVAILABLE_400_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
 /// 把错误连同 `source()` 原因链拼成一行。
 ///
 /// reqwest / hyper 的外层文本只有「error sending request」「error decoding response body」
@@ -393,6 +436,78 @@ mod tests {
         ];
         for (error, expected) in cases {
             assert_eq!(classify_error_chain(&error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_400_matches_issue_10667_json_body() {
+        let body = r#"{"error":{"type":"<nil>","message":"Model 'claude-opus-5-5' is not available on any active credential"},"type":"error"}"#;
+        assert!(is_retryable_upstream_400(400, Some(body)));
+    }
+
+    #[test]
+    fn retryable_upstream_400_is_case_insensitive_and_checks_recognized_fields() {
+        for body in [
+            r#"{"error":{"message":"MODEL 'CLAUDE-OPUS-5-5' IS NOT AVAILABLE ON ANY ACTIVE CREDENTIAL"}}"#,
+            r#"{"error":{"code":"not available on any active credential"}}"#,
+            r#"{"error":{"type":"Not Available On Any Active Credential"}}"#,
+            r#"{"message":"model not available on any active credential"}"#,
+            r#"{"detail":"model not available on any active credential"}"#,
+            r#"{"error":"model not available on any active credential"}"#,
+        ] {
+            assert!(is_retryable_upstream_400(400, Some(body)), "{body}");
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_400_matches_non_json_plain_text() {
+        let body =
+            "Upstream error: Model 'claude-opus-5-5' is not available on any active credential";
+        assert!(is_retryable_upstream_400(400, Some(body)));
+    }
+
+    #[test]
+    fn retryable_upstream_400_ignores_unrelated_json_fields() {
+        for body in [
+            r#"{"error":{"type":"invalid_request_error","message":"bad param"},"input":"not available on any active credential"}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"bad param","param":"not available on any active credential"}}"#,
+            r#"{"echo":"Model 'claude-opus-5-5' is not available on any active credential"}"#,
+            r#"{"data":{"text":"not available on any active credential"}}"#,
+            r#""not available on any active credential""#,
+        ] {
+            assert!(!is_retryable_upstream_400(400, Some(body)), "{body}");
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_400_keeps_normal_400s_non_retryable() {
+        for body in [
+            None,
+            Some(""),
+            Some("   "),
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"temperature must be between 0 and 1"}}"#,
+            ),
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: context length exceeded"}}"#,
+            ),
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"Could not parse JSON request body"}}"#,
+            ),
+            Some("bad request: missing required field 'messages'"),
+        ] {
+            assert!(!is_retryable_upstream_400(400, body), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn retryable_upstream_400_only_matches_status_400() {
+        let body = r#"{"error":{"type":"<nil>","message":"Model 'claude-opus-5-5' is not available on any active credential"},"type":"error"}"#;
+        for status in [401, 403, 404, 405, 413, 422, 429, 500, 502] {
+            assert!(
+                !is_retryable_upstream_400(status, Some(body)),
+                "status={status}"
+            );
         }
     }
 }

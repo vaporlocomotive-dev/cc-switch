@@ -1522,6 +1522,175 @@ fn xai_oauth_token_auth_failures_are_not_retryable() {
 }
 
 #[test]
+fn active_credential_unavailable_400_is_retryable() {
+    let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+    let provider = test_provider_with_type(None);
+    let issue_10667_body = r#"{"error":{"type":"<nil>","message":"Model 'claude-opus-5-5' is not available on any active credential"},"type":"error"}"#;
+
+    for (status, body) in [
+        (400, Some(issue_10667_body)),
+        (
+            400,
+            Some(r#"{"error":{"message":"MODEL 'X' IS NOT AVAILABLE ON ANY ACTIVE CREDENTIAL"}}"#),
+        ),
+        (
+            400,
+            Some("Model 'claude-opus-5-5' is not available on any active credential"),
+        ),
+        (404, None),
+    ] {
+        assert_eq!(
+            forwarder.categorize_proxy_error(
+                &ProxyError::UpstreamError {
+                    status,
+                    body: body.map(str::to_string),
+                },
+                &provider,
+            ),
+            ErrorCategory::Retryable,
+            "status={status} body={body:?}"
+        );
+    }
+
+    for (status, body) in [
+        (
+            400,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"invalid param"},"input":"not available on any active credential"}"#,
+            ),
+        ),
+        (
+            400,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: context length exceeded"}}"#,
+            ),
+        ),
+        (
+            400,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"Could not parse JSON body"}}"#,
+            ),
+        ),
+        (422, Some(issue_10667_body)),
+    ] {
+        assert_eq!(
+            forwarder.categorize_proxy_error(
+                &ProxyError::UpstreamError {
+                    status,
+                    body: body.map(str::to_string),
+                },
+                &provider,
+            ),
+            ErrorCategory::NonRetryable,
+            "status={status} body={body:?}"
+        );
+    }
+
+    // Official Codex routes must still never fail over across accounts.
+    let mut official_codex = test_provider_with_type(None);
+    official_codex.id = "codex-official".to_string();
+    official_codex.category = Some("official".to_string());
+    assert_eq!(
+        forwarder.categorize_proxy_error(
+            &ProxyError::UpstreamError {
+                status: 400,
+                body: Some(issue_10667_body.to_string()),
+            },
+            &official_codex,
+        ),
+        ErrorCategory::NonRetryable
+    );
+}
+
+#[tokio::test]
+async fn rectifier_retry_failure_fails_over_on_active_credential_400() {
+    let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+    let provider = test_provider_with_type(None);
+    let issue_10667_body = r#"{"error":{"type":"<nil>","message":"Model 'claude-opus-5-5' is not available on any active credential"},"type":"error"}"#;
+
+    let mut last_error = None;
+    let mut last_provider = None;
+    let normal_400 = ProxyError::UpstreamError {
+        status: 400,
+        body: Some(
+            r#"{"error":{"type":"invalid_request_error","message":"bad parameter"}}"#.to_string(),
+        ),
+    };
+    assert!(forwarder
+        .handle_rectifier_retry_failure(
+            normal_400,
+            &provider,
+            &AppType::Claude,
+            "整流",
+            &mut last_error,
+            &mut last_provider,
+        )
+        .await
+        .is_some());
+    assert!(forwarder
+        .router
+        .get_circuit_breaker_stats(&provider.id, &AppType::Claude)
+        .await
+        .is_none());
+
+    let credential_400 = ProxyError::UpstreamError {
+        status: 400,
+        body: Some(issue_10667_body.to_string()),
+    };
+    assert!(forwarder
+        .handle_rectifier_retry_failure(
+            credential_400,
+            &provider,
+            &AppType::Claude,
+            "整流",
+            &mut last_error,
+            &mut last_provider,
+        )
+        .await
+        .is_none());
+    let stats = forwarder
+        .router
+        .get_circuit_breaker_stats(&provider.id, &AppType::Claude)
+        .await
+        .expect("credential 400 must record failure on the circuit breaker");
+    assert_eq!(stats.consecutive_failures, 1);
+    assert!(last_error.is_some());
+    assert_eq!(
+        last_provider.as_ref().map(|p| p.id.as_str()),
+        Some(provider.id.as_str())
+    );
+
+    // Official Codex routes must never fail over on credential 400 after rectifier retry.
+    let mut official_codex = test_provider_with_type(None);
+    official_codex.id = "codex-official".to_string();
+    official_codex.category = Some("official".to_string());
+    let mut official_last_error = None;
+    let mut official_last_provider = None;
+    let official_credential_400 = ProxyError::UpstreamError {
+        status: 400,
+        body: Some(issue_10667_body.to_string()),
+    };
+    assert!(forwarder
+        .handle_rectifier_retry_failure(
+            official_credential_400,
+            &official_codex,
+            &AppType::Codex,
+            "整流",
+            &mut official_last_error,
+            &mut official_last_provider,
+        )
+        .await
+        .is_some());
+    assert!(forwarder
+        .router
+        .get_circuit_breaker_stats(&official_codex.id, &AppType::Codex)
+        .await
+        .is_none());
+    assert!(official_last_error.is_none());
+    assert!(official_last_provider.is_none());
+}
+
+#[test]
 fn official_codex_rejects_stale_proxy_placeholder_with_restart_hint() {
     let mut headers = HeaderMap::new();
     headers.insert(
